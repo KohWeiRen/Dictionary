@@ -336,6 +336,21 @@ class AIIntegrationTests(IsolatedStore, unittest.TestCase):
         self.assertIn('"level": "A2"', generate.call_args.args[1])
         self.assertEqual(store.get_level(123), "A2")
 
+    def test_conversational_reply_allows_a_natural_sentence(self):
+        long_reply = ("Quiero estudiar español y descansar un poco. " * 5).strip()
+        reply = lessons.TutorReply.model_validate({**REPLY_DATA, "reply_es": long_reply})
+        self.assertEqual(reply.reply_es, long_reply)
+        self.assertGreater(len(reply.reply_es), 150)
+
+    def test_practice_start_uses_focus_not_correct(self):
+        reply = lessons.TutorReply.model_validate({**REPLY_DATA, "correction_es": "",
+                                                   "explanation_en": "Focus: quiero + infinitive."})
+        output = lessons.format_reply(reply, start=True)
+        self.assertNotIn("✅ Correct", output)
+        self.assertIn("Focus: quiero + infinitive.", output)
+        self.assertIn("Form tip", output)
+        self.assertIn("Tense shift", output)
+
     def test_practice_correction_persists_bounded_context(self):
         reply = lessons.TutorReply.model_validate(REPLY_DATA)
         with patch.object(lessons, "generate_json", return_value=reply) as generate:

@@ -21,6 +21,8 @@ from Custom_modules.curriculum import Unit, unit_by_key, unit_for_count, units_f
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=650)]
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
 MediumText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+ReplyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+CorrectionText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=220)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
 
 
@@ -90,18 +92,20 @@ class SpanishLesson(GeneratedLesson):
 
 
 class TutorReply(Structured):
-    reply_es: ShortText
-    translation_en: ShortText
-    correction_es: Annotated[str, StringConstraints(strip_whitespace=True, max_length=150)]
+    reply_es: ReplyText
+    translation_en: ReplyText
+    correction_es: CorrectionText
     explanation_en: Text
     form_note: Note
     tense_tip: MediumText
-    follow_up_es: ShortText
-    follow_up_en: ShortText
+    follow_up_es: ReplyText
+    follow_up_en: ReplyText
 
     @property
     def audio_text(self) -> str:
-        return " ".join(text for text in (self.correction_es, self.reply_es, self.follow_up_es) if text)
+        # The correction is already shown in text; speaking the reply and
+        # follow-up keeps the two audio tracks under the speech limit.
+        return " ".join(text for text in (self.reply_es, self.follow_up_es) if text)
 
 
 class VoiceTutorReply(TutorReply):
@@ -439,7 +443,9 @@ def practice_reply(chat: int | str, text: str, start: bool = False) -> TutorRepl
         "student_message": text,
     }
     prompt = """Have one conversational Spanish turn. If starting a role-play, set up the
-situation and ask one easy question. Otherwise:
+situation and ask one easy question. In start mode, correction_es must be "",
+and explanation_en is one focus sentence for the current unit, not a comment
+that the student was correct or made no error. Otherwise:
 
 1. Find the smallest real error in the student's Spanish: wrong form (infinitive,
    conjugated verb, gerund, participle), wrong tense, agreement, or word order.
@@ -453,6 +459,8 @@ situation and ask one easy question. Otherwise:
 6. reply_es continues naturally and follow_up_es asks one easy question.
 Translate reply_es and follow_up_es into English. Use the current unit's pattern
 when it fits; do not force it into an unrelated answer. Keep it conversational.
+Keep reply_es, follow_up_es and their English translations under 220 characters
+each, and correction_es under 200 characters. One short sentence is enough.
 Context:
 """ + json.dumps(context, ensure_ascii=False)
     result = generate_json(SYSTEM, prompt, TutorReply, session=f"practice:{chat}")
@@ -460,11 +468,14 @@ Context:
     return result
 
 
-def format_reply(reply: TutorReply) -> str:
+def format_reply(reply: TutorReply, start: bool = False) -> str:
     lines = ["🇪🇸 Conversation practice"]
     if isinstance(reply, VoiceTutorReply):
         lines.extend([f"I heard: {reply.transcript_es}", ""])
-    if reply.correction_es:
+    if start:
+        if reply.explanation_en:
+            lines.extend([f"Focus: {reply.explanation_en}", ""])
+    elif reply.correction_es:
         lines.extend([f"Try: {reply.correction_es}"])
         if reply.explanation_en:
             lines.append(f"Why: {reply.explanation_en}")
@@ -476,7 +487,9 @@ def format_reply(reply: TutorReply) -> str:
         lines.append(f"Form tip: {reply.form_note}")
     if reply.tense_tip:
         lines.append(f"Tense shift: {reply.tense_tip}")
-    lines.extend(["", reply.reply_es, f"→ {reply.translation_en}", "", reply.follow_up_es,
+    if not start:
+        lines.append("")
+    lines.extend([reply.reply_es, f"→ {reply.translation_en}", "", reply.follow_up_es,
                   f"→ {reply.follow_up_en}", "", "Reply in Spanish to continue. /drill for forms. /reset starts fresh."])
     return "\n".join(lines)
 

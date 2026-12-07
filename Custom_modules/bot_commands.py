@@ -198,7 +198,7 @@ async def dispatch_text(chat_id: int, text: str, private: bool = True) -> None:
             elif cmd != "/reply":
                 arg = text
             reply = await asyncio.to_thread(practice_reply, chat_id, arg, start)
-            output, speech = format_reply(reply), reply.audio_text
+            output, speech = format_reply(reply, start), reply.audio_text
         else:
             output = HELP
     except AIUnavailable as exc:
