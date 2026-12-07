@@ -6,10 +6,16 @@ from telegram import Bot
 
 from important_info.API_loader import env
 from Custom_modules import learning_store as store
+from Custom_modules import conjugator
+from Custom_modules import drills
+from Custom_modules.ai_client import AIUnavailable
+from Custom_modules.curriculum import resolve_unit
 from Custom_modules.dictionary_api_v2 import fetch_mw_english_json, fetch_mw_spanish_json, fetch_en_example, format_mw_entries, mw_response_kind, mw_examples
-from Custom_modules.gemini_client import AIUnavailable
 from Custom_modules.spanish_audio import MAX_SPEECH_CHARS
-from Custom_modules.spanish_lessons import lesson_for_date, format_lesson, format_answer, practice_reply, practice_voice, format_reply, SpanishLesson
+from Custom_modules.spanish_lessons import (lesson_for_date, format_lesson, format_answer,
+                                            practice_reply, practice_voice, format_reply,
+                                            format_progress, format_grammar_card,
+                                            format_conjugation_card, load_lesson, SpanishLesson)
 from Custom_modules.telegram_bot import _send_async, send_spanish_audio
 
 logger = logging.getLogger(__name__)
@@ -18,17 +24,23 @@ HELP = """📖 Dictionary Bot
 /word or /daily — daily English vocabulary + AI Spanish lesson and audio
 /lesson [YYYY-MM-DD] — today's lesson or replay a saved date
 /answer [YYYY-MM-DD] — reveal the saved lesson's model answer
+/grammar [unit] — today's grammar card, no AI call
+/conjugar <verb> [tense] — full present/past/future table, no AI call
+/drill [present|past|future|perfect|choose] — 5 local form questions
+/stop — end the current drill
 /practice [topic] — start a Spanish conversation, e.g. ordering coffee
 /reply <Spanish> — correct your answer and continue the conversation
 /listen [Spanish text] — normal + slow audio (today's dialogue if omitted)
 /level [A1|A2|B1|B2] — see or change your Spanish level
-/reset — reset the conversation
+/progress — streak, lessons, drill accuracy and recent wins
+/reset — reset the conversation and drill
 /en <word> or /dict <word> — English dictionary lookup
 /es <palabra> — Spanish dictionary lookup and pronunciation
 /help — show commands
 
 In the owner's private chat, you can also send Spanish text to practice.
 Send a short voice note to practice speaking and get a transcript + correction.
+During a /drill, send the answer as a normal message; it is checked locally.
 """
 
 
@@ -56,7 +68,7 @@ def saved_lesson(chat_id: int, day: datetime.date) -> SpanishLesson:
     payload = store.cached_lesson(chat_id, day)
     if not payload:
         raise AIUnavailable("No saved lesson for that date. Get today's lesson with /lesson first.")
-    return SpanishLesson.model_validate_json(payload)
+    return load_lesson(payload)
 
 
 def command_date(arg: str) -> datetime.date:
@@ -66,6 +78,46 @@ def command_date(arg: str) -> datetime.date:
         return datetime.date.fromisoformat(arg)
     except ValueError:
         raise AIUnavailable("Use a saved date in YYYY-MM-DD format, or omit the date for today.") from None
+
+
+def grammar_card(chat_id: int, arg: str) -> str:
+    level = store.get_level(chat_id)
+    unit = resolve_unit(arg, level) if arg else drills.current_unit(chat_id, level)
+    if unit is None:
+        raise AIUnavailable("Unknown unit. Use /grammar, /grammar 4, or /grammar future.")
+    focus = drills.current_focus_verb(chat_id, unit)
+    return format_grammar_card(unit, focus, level)
+
+
+def conjugation_card(arg: str) -> str:
+    if not arg:
+        raise AIUnavailable("Usage: /conjugar <verb> [present|past|future|perfect]. Example: /conjugar jugar past")
+    parts = arg.split()
+    verb = parts[0].lower()
+    if not conjugator.is_verb(verb):
+        raise AIUnavailable("That verb is not in the local table yet. Try: " + ", ".join(sorted(conjugator.VERBS)) + ".")
+    tense = parts[1].lower() if len(parts) > 1 else None
+    try:
+        return format_conjugation_card(verb, tense)
+    except ValueError as error:
+        raise AIUnavailable(str(error)) from None
+
+
+def begin_drill(chat_id: int, arg: str) -> str:
+    level = store.get_level(chat_id)
+    try:
+        tense = drills.resolve_tense_filter(arg)
+        return drills.start_drill(chat_id, level, tense)
+    except ValueError as error:
+        raise AIUnavailable(str(error)) from None
+
+
+def answer_pending_drill(chat_id: int, text: str) -> str:
+    level = store.get_level(chat_id)
+    try:
+        return drills.answer_drill(chat_id, level, text)
+    except ValueError as error:
+        raise AIUnavailable(str(error)) from None
 
 
 async def dispatch_text(chat_id: int, text: str, private: bool = True) -> None:
@@ -99,10 +151,21 @@ async def dispatch_text(chat_id: int, text: str, private: bool = True) -> None:
         elif cmd == "/lesson":
             day = command_date(arg)
             lesson = await asyncio.to_thread(lesson_for_date, chat_id, day)
-            output, speech = format_lesson(lesson, day), lesson.audio_text
+            output, speech = format_lesson(lesson, day, chat_id), lesson.audio_text
         elif cmd == "/answer":
             lesson = await asyncio.to_thread(saved_lesson, chat_id, command_date(arg))
             output = format_answer(lesson)
+        elif cmd == "/grammar":
+            output = await asyncio.to_thread(grammar_card, chat_id, arg)
+        elif cmd == "/conjugar":
+            output = await asyncio.to_thread(conjugation_card, arg)
+        elif cmd == "/drill":
+            output = await asyncio.to_thread(begin_drill, chat_id, arg)
+        elif cmd == "/stop":
+            await asyncio.to_thread(store.clear_drill, chat_id)
+            output = "Drill stopped. Send /drill to start again, or reply with Spanish for conversation practice."
+        elif cmd == "/progress":
+            output = await asyncio.to_thread(format_progress, chat_id)
         elif cmd == "/listen":
             if not arg:
                 lesson = await asyncio.to_thread(saved_lesson, chat_id, store.local_today())
@@ -121,10 +184,14 @@ async def dispatch_text(chat_id: int, text: str, private: bool = True) -> None:
                 output = "Your Spanish level: " + await asyncio.to_thread(store.get_level, chat_id)
         elif cmd == "/reset":
             await asyncio.to_thread(store.reset_conversation, chat_id)
-            output = "Conversation reset. Use /practice <topic> to begin again. Your saved lessons remain available."
+            await asyncio.to_thread(store.clear_drill, chat_id)
+            output = "Conversation and drill reset. Use /practice <topic> to begin again. Your saved lessons remain available."
+        elif not cmd.startswith("/") and private and await asyncio.to_thread(store.pending_drill, chat_id):
+            output = await asyncio.to_thread(answer_pending_drill, chat_id, text)
         elif cmd in ("/practice", "/reply") or (not cmd.startswith("/") and private):
             start = cmd == "/practice"
             if start:
+                await asyncio.to_thread(store.clear_drill, chat_id)
                 arg = arg or "an everyday conversation using today's vocabulary"
             elif cmd == "/reply" and not arg:
                 raise AIUnavailable("Usage: /reply <your Spanish answer>")

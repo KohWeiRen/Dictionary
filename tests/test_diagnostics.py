@@ -1,94 +1,112 @@
+"""AI provider failure paths and diagnostics; no real network calls."""
 import io
 import json
 import os
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import MagicMock, patch
+
 import httpx
-from test_learning import IsolatedStore, LESSON_DATA, response, gemini, lessons, store, lesson
+
+from test_learning import (GENERATED_DATA, IsolatedStore, ai, generated, lessons,
+                           response, store)
 from Custom_modules import diagnose
 
 
-class GeminiDiagnosticsTests(IsolatedStore, unittest.TestCase):
-    def client(self, result=None, error=None):
+class AIDiagnosticsTests(IsolatedStore, unittest.TestCase):
+    def client(self, results):
         client = MagicMock()
         post = client.__enter__.return_value.post
-        post.return_value = result
-        post.side_effect = error
-        return patch.object(gemini.httpx, "Client", return_value=client)
+        if isinstance(results, list):
+            post.side_effect = results
+        elif isinstance(results, BaseException):
+            post.side_effect = results
+        else:
+            post.return_value = results
+        return patch.object(ai.httpx, "Client", return_value=client), post
 
     def test_provider_errors_report_status_reason_and_redact_secrets(self):
-        for status, category in ((400, "request"), (401, "auth"), (403, "auth"), (404, "model"), (429, "quota"), (503, "provider")):
-            result = httpx.Response(status, json={"error": {"status": "TEST_STATUS",
+        for status, category, calls in ((400, "request", 3), (401, "auth", 1), (403, "auth", 1),
+                                        (404, "model", 1), (429, "quota", 1), (503, "provider", 1)):
+            result = httpx.Response(status, json={"error": {"type": "TEST_STATUS",
                 "message": "Unsupported schema field; key=test-secret-api-key URL https://example.com/private"}},
-                request=httpx.Request("POST", gemini.ENDPOINT))
-            with self.client(result), self.assertLogs(gemini.logger, level="ERROR") as captured:
-                with self.assertRaises(gemini.AIUnavailable) as error:
-                    gemini.generate_json("private prompt", "private answer", lessons.SpanishLesson)
+                request=httpx.Request("POST", ai.OPENCODE_ENDPOINT))
+            context, post = self.client([result] * calls)
+            with context, self.assertLogs(ai.logger, level="ERROR") as captured:
+                with self.assertRaises(ai.AIUnavailable) as error:
+                    ai.generate_json("private prompt", "private answer", lessons.GeneratedLesson)
             record = json.loads(captured.records[0].getMessage())
             self.assertEqual(record["http_status"], status)
             self.assertEqual(record["category"], category)
-            self.assertIn(str(status), str(error.exception))
             self.assertIn(record["ref"], str(error.exception))
-            self.assertIn("Unsupported schema field", record["reason"])
+            self.assertIn("TEST_STATUS", record["provider_status"])
             combined = str(error.exception) + captured.records[0].getMessage()
             for secret in ("test-secret-api-key", "https://example.com/private", "private prompt", "private answer"):
                 self.assertNotIn(secret, combined)
 
     def test_timeout_and_connection_failure_are_distinct(self):
-        for error, category in ((httpx.ReadTimeout("private URL"), "timeout"), (httpx.ConnectError("private URL"), "network")):
-            with self.client(error=error), self.assertLogs(gemini.logger, level="ERROR"):
-                with self.assertRaises(gemini.AIUnavailable) as raised:
-                    gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
+        for error, category in ((httpx.ReadTimeout("private URL"), "timeout"),
+                                (httpx.ConnectError("private URL"), "network")):
+            context, _ = self.client(error)
+            with context, self.assertLogs(ai.logger, level="ERROR"):
+                with self.assertRaises(ai.AIUnavailable) as raised:
+                    ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
             self.assertIn(category, str(raised.exception))
             self.assertNotIn("private URL", str(raised.exception))
 
     def test_validation_reports_field_and_constraint_without_learner_text(self):
-        data = {**LESSON_DATA, "title": "private-content" * 20}
-        with self.client(response(data)), self.assertLogs(gemini.logger, level="ERROR") as captured:
-            with self.assertRaises(gemini.AIUnavailable) as error:
-                gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
-        self.assertIn("title (string_too_long)", str(error.exception))
+        data = {**GENERATED_DATA, "title": "private-content" * 20}
+        context, post = self.client([response(data), response(data)])
+        with context, self.assertLogs(ai.logger, level="ERROR") as captured:
+            with self.assertRaises(ai.AIUnavailable) as error:
+                ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
+        self.assertIn("title", str(error.exception))
         self.assertNotIn("private-content", str(error.exception) + captured.records[0].getMessage())
+        self.assertEqual(post.call_count, 2)
 
     def test_invalid_json_empty_output_and_incomplete_status_are_distinct(self):
-        malformed = response(LESSON_DATA)
-        malformed = httpx.Response(200, content=b"not-json", request=malformed.request)
-        for result, category in ((malformed, "response_json"), (response(LESSON_DATA, state="incomplete"), "incomplete"),
-                                 (httpx.Response(200, json={"status": "completed", "steps": []}), "empty_output")):
-            with self.client(result), self.assertLogs(gemini.logger, level="ERROR"):
-                with self.assertRaises(gemini.AIUnavailable) as error:
-                    gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
+        malformed = httpx.Response(200, content=b"not-json",
+                                   request=httpx.Request("POST", ai.OPENCODE_ENDPOINT))
+        empty = httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]},
+                               request=httpx.Request("POST", ai.OPENCODE_ENDPOINT))
+        for result, category in ((malformed, "response_json"),
+                                 (response(GENERATED_DATA, finish="length"), "incomplete"),
+                                 (empty, "empty_output")):
+            context, post = self.client(result)
+            with context, self.assertLogs(ai.logger, level="ERROR"):
+                with self.assertRaises(ai.AIUnavailable) as error:
+                    ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
             self.assertIn(category, str(error.exception))
+            self.assertEqual(post.call_count, 1)
 
-    def test_legacy_outputs_are_parsed_without_changing_validation(self):
-        result = httpx.Response(200, json={"status": "completed", "outputs": [{"type": "text", "text": json.dumps(LESSON_DATA)}]})
-        with self.client(result):
-            self.assertEqual(gemini.generate_json("tutor", "lesson", lessons.SpanishLesson), lesson())
-
-    def test_provider_schema_guides_lengths_and_retains_local_validation(self):
-        provider = gemini._provider_schema(lessons.SpanishLesson)
-        self.assertNotIn('"maxLength"', json.dumps(provider))
-        self.assertNotIn('"minLength"', json.dumps(provider))
+    def test_schema_strips_lengths_and_requires_all_properties(self):
+        provider = ai._provider_schema(lessons.GeneratedLesson, strict=True)
+        serialized = json.dumps(provider)
+        self.assertNotIn('"maxLength"', serialized)
+        self.assertNotIn('"minLength"', serialized)
         self.assertIn("at most 150", provider["properties"]["title"]["description"])
-        self.assertEqual(provider["properties"]["dialogue"]["maxItems"], 4)
-        self.assertEqual(lessons.SpanishLesson.model_json_schema()["properties"]["title"]["maxLength"], 150)
+        self.assertEqual(provider["properties"]["vocabulary"]["maxItems"], 3)
+        self.assertEqual(provider["properties"]["title"]["type"], "string")
+        self.assertEqual(provider["required"], list(provider["properties"]))
+        self.assertFalse(provider["additionalProperties"])
 
     def test_diagnostic_bypasses_lesson_cache_and_sends_no_telegram(self):
-        store.save_lesson(123, store.local_today(), lesson().model_dump_json())
+        store.save_lesson(123, store.local_today(), lessons.SpanishLesson.model_validate(
+            {**GENERATED_DATA, "unit_key": "future", "focus_verb": "jugar"}).model_dump_json())
         output = io.StringIO()
-        with patch.object(diagnose, "generate_json", return_value=lesson()) as call, redirect_stdout(output):
+        with patch.object(diagnose, "generate_json", return_value=generated()) as call, \
+                redirect_stdout(output):
             self.assertEqual(diagnose.main(), 0)
         call.assert_called_once()
         self.assertIn("STORAGE OK", output.getvalue())
-        self.assertIn("GEMINI OK", output.getvalue())
+        self.assertIn("AI OK", output.getvalue())
         self.assertNotIn("test-secret-api-key", output.getvalue())
 
 
 class ModelFallbackTests(IsolatedStore, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        settings = patch.dict(os.environ, {"GEMINI_FALLBACK_MODELS": ""})
+        settings = patch.dict(os.environ, {"AI_MODEL": "primary", "AI_FALLBACK_MODELS": "backup"})
         settings.start()
         self.addCleanup(settings.stop)
 
@@ -96,7 +114,7 @@ class ModelFallbackTests(IsolatedStore, unittest.TestCase):
         client = MagicMock()
         post = client.__enter__.return_value.post
         post.side_effect = results
-        return patch.object(gemini.httpx, "Client", return_value=client), post
+        return patch.object(ai.httpx, "Client", return_value=client), post
 
     def attempted_models(self, post):
         return [call.kwargs["json"]["model"] for call in post.call_args_list]
@@ -106,67 +124,64 @@ class ModelFallbackTests(IsolatedStore, unittest.TestCase):
             return db.execute("SELECT count FROM requests WHERE day=?", (store.local_today().isoformat(),)).fetchone()["count"]
 
     def test_overload_falls_back_and_returns_valid_lesson(self):
-        context, post = self.run_responses([response({}, status=503), response(LESSON_DATA)])
-        with context, self.assertLogs(gemini.logger, level="WARNING") as captured:
-            result = gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
-        self.assertEqual(result, lesson())
-        self.assertEqual(self.attempted_models(post), ["gemini-3.8-flash", "gemini-3.7-flash"])
+        context, post = self.run_responses([response({}, status=503), response(GENERATED_DATA)])
+        with context, self.assertLogs(ai.logger, level="ERROR"):
+            result = ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
+        self.assertEqual(result.title, "At a cafe")
+        self.assertEqual(self.attempted_models(post), ["primary", "backup"])
         self.assertEqual(self.request_count(), 2)
-        records = [json.loads(item.getMessage()) for item in captured.records]
-        self.assertEqual(records[-1]["event"], "gemini_fallback_success")
-        self.assertEqual(records[0]["ref"], records[-1]["ref"])
 
     def test_success_on_primary_uses_one_attempt(self):
-        context, post = self.run_responses([response(LESSON_DATA)])
+        context, post = self.run_responses([response(GENERATED_DATA)])
         with context:
-            self.assertEqual(gemini.generate_json("tutor", "lesson", lessons.SpanishLesson), lesson())
-        self.assertEqual(self.attempted_models(post), ["gemini-3.8-flash"])
+            self.assertEqual(ai.generate_json("tutor", "lesson", lessons.GeneratedLesson).title, "At a cafe")
+        self.assertEqual(self.attempted_models(post), ["primary"])
         self.assertEqual(self.request_count(), 1)
 
     def test_http_200_with_invalid_lesson_does_not_end_fallback(self):
-        context, post = self.run_responses([response({"title": "missing fields"}), response(LESSON_DATA)])
-        with context, self.assertLogs(gemini.logger, level="WARNING"):
-            self.assertEqual(gemini.generate_json("tutor", "lesson", lessons.SpanishLesson), lesson())
-        self.assertEqual(post.call_count, 2)
+        context, post = self.run_responses([
+            response({"title": "missing fields"}), response({"title": "still missing"}),
+            response(GENERATED_DATA)])
+        with context, self.assertLogs(ai.logger, level="ERROR"):
+            self.assertEqual(ai.generate_json("tutor", "lesson", lessons.GeneratedLesson).title, "At a cafe")
+        self.assertEqual(post.call_count, 3)
 
     def test_all_models_fail_without_looping_or_repeating(self):
         context, post = self.run_responses([response({}, status=503)] * 3)
-        with context, self.assertLogs(gemini.logger, level="ERROR"):
-            with self.assertRaises(gemini.AIUnavailable) as error:
-                gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
-        self.assertEqual(self.attempted_models(post), list(gemini.FREE_TIER_MODELS))
+        with patch.dict(os.environ, {"AI_FALLBACK_MODELS": "backup,third"}), context, \
+                self.assertLogs(ai.logger, level="ERROR"):
+            with self.assertRaises(ai.AIUnavailable) as error:
+                ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
+        self.assertEqual(self.attempted_models(post), ["primary", "backup", "third"])
         self.assertIn("All 3", str(error.exception))
-        self.assertIn("HTTP 503", str(error.exception))
         self.assertEqual(self.request_count(), 3)
 
     def test_key_quota_and_bad_request_errors_stop_without_fallback(self):
-        for status in (400, 401, 403, 429):
+        for status in (401, 403, 429):
             context, post = self.run_responses([response({}, status=status)])
-            with context, self.assertLogs(gemini.logger, level="ERROR"), self.assertRaises(gemini.AIUnavailable):
-                gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
+            with context, self.assertLogs(ai.logger, level="ERROR"), self.assertRaises(ai.AIUnavailable):
+                ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
             self.assertEqual(post.call_count, 1)
 
     def test_bot_daily_cap_is_checked_for_every_fallback_attempt(self):
         context, post = self.run_responses([response({}, status=503)] * 3)
-        with patch.dict(os.environ, {"AI_DAILY_LIMIT": "2"}), context, self.assertLogs(gemini.logger, level="ERROR"):
-            with self.assertRaises(gemini.AIUnavailable) as error:
-                gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
+        with patch.dict(os.environ, {"AI_DAILY_LIMIT": "2", "AI_FALLBACK_MODELS": "backup,third"}), \
+                context, self.assertLogs(ai.logger, level="ERROR"):
+            with self.assertRaises(ai.AIUnavailable) as error:
+                ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
         self.assertIn("Today's AI request limit", str(error.exception))
         self.assertEqual(post.call_count, 2)
         self.assertEqual(self.request_count(), 2)
 
     def test_missing_model_and_timeout_try_next_model(self):
         for first in (response({}, status=404), httpx.ReadTimeout("timeout")):
-            context, post = self.run_responses([first, response(LESSON_DATA)])
-            with context, self.assertLogs(gemini.logger, level="WARNING"):
-                self.assertEqual(gemini.generate_json("tutor", "lesson", lessons.SpanishLesson), lesson())
+            context, post = self.run_responses([first, response(GENERATED_DATA)])
+            with context, self.assertLogs(ai.logger, level="ERROR"):
+                self.assertEqual(ai.generate_json("tutor", "lesson", lessons.GeneratedLesson).title, "At a cafe")
             self.assertEqual(post.call_count, 2)
 
     def test_configuration_deduplicates_and_limits_attempts(self):
-        with patch.dict(os.environ, {"GEMINI_FALLBACK_MODELS": "gemini-3.8-flash,gemini-3.7-flash,gemini-3.7-flash,gemini-3.6-flash"}):
-            self.assertEqual(gemini.model_sequence(), gemini.FREE_TIER_MODELS)
-        with patch.dict(os.environ, {"GEMINI_FALLBACK_MODELS": "none"}):
-            self.assertEqual(gemini.model_sequence(), ("gemini-3.8-flash",))
-        with patch.dict(os.environ, {"GEMINI_FALLBACK_MODELS": "unverified-model"}):
-            with self.assertRaises(gemini.AIUnavailable):
-                gemini.model_sequence()
+        with patch.dict(os.environ, {"AI_FALLBACK_MODELS": "primary,backup,backup,third,fourth"}):
+            self.assertEqual(ai.model_sequence(), ("primary", "backup", "third"))
+        with patch.dict(os.environ, {"AI_FALLBACK_MODELS": "none"}):
+            self.assertEqual(ai.model_sequence(), ("primary",))

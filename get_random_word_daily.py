@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from Custom_modules.dictionary_api_v2 import fetch_mw_english_json, mw_audio_url
 from Custom_modules.english_vocabulary import WORDS
 from Custom_modules.spanish_lessons import format_lesson, lesson_for_date, SpanishLesson
-from Custom_modules.gemini_client import AIUnavailable
+from Custom_modules.ai_client import AIUnavailable, missing_settings, provider_label
 from Custom_modules import learning_store as store
 from Custom_modules.telegram_bot import _send_async, send_spanish_audio
 from important_info.API_loader import env
@@ -76,7 +76,7 @@ def build_daily_bundle(today: datetime.date | None = None, chat_id: int | str | 
     speech = None
     try:
         lesson = lesson_for_date(chat_id, today)
-        spanish = format_lesson(lesson, today)
+        spanish = format_lesson(lesson, today, chat_id)
         speech = lesson.audio_text
     except AIUnavailable as exc:
         spanish = f"🇪🇸 {exc}"
@@ -84,7 +84,7 @@ def build_daily_bundle(today: datetime.date | None = None, chat_id: int | str | 
         if recent:
             saved = SpanishLesson.model_validate_json(recent[0]["payload"])
             saved_date = datetime.date.fromisoformat(recent[0]["day"])
-            spanish += "\n\nReview your saved lesson while AI is unavailable:\n" + format_lesson(saved, saved_date)
+            spanish += "\n\nReview your saved lesson while AI is unavailable:\n" + format_lesson(saved, saved_date, chat_id)
             speech = saved.audio_text
     text = "\n".join([
         f"📖 Daily Practice · {today.strftime('%d %b %Y')}", "", english,
@@ -125,14 +125,18 @@ def main() -> None:
     args = parser.parse_args()
     if args.check:
         missing = [key for key in ("TELEGRAM_API_KEY", "BOT_OWNER_ID", "MERRIAM_WEBSTER_DICT_API",
-                                   "MERRIAM_WEBSTER_SPANISH_DICT_API", "GEMINI_API_KEY") if not os.getenv(key)]
+                                   "MERRIAM_WEBSTER_SPANISH_DICT_API") if not os.getenv(key)]
+        try:
+            missing.extend(missing_settings())
+        except AIUnavailable as error:
+            parser.exit(1, str(error) + "\n")
         if missing:
             parser.exit(1, "Missing settings: " + ", ".join(missing) + "\n")
         try:
             backend = store.storage_backend()
         except store.StoreUnavailable as error:
             parser.exit(1, str(error) + "\n")
-        print(f"Required settings are present. Storage: {backend}. Credentials have not been validated remotely.")
+        print(f"Required settings are present. AI: {provider_label()}. Storage: {backend}. Credentials have not been validated remotely.")
         return
     if args.preview:
         print(build_message(args.date))

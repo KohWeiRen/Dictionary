@@ -13,6 +13,12 @@ services:
         value: 3.13.5
       - key: REQUIRE_DATABASE
         value: "true"
+      - key: AI_PROVIDER
+        value: auto
+      - key: AI_MODEL
+        value: deepseek-v4.1-flash
+      - key: AI_FALLBACK_MODELS
+        value: none
       - key: GEMINI_MODEL
         value: gemini-3.8-flash
       - key: GEMINI_FALLBACK_MODELS
@@ -30,6 +36,8 @@ services:
       - key: MERRIAM_WEBSTER_SPANISH_DICT_API
         sync: false
       - key: WEBHOOK_SECRET
+        sync: false
+      - key: OPENCODE_API_KEY
         sync: false
       - key: GEMINI_API_KEY
         sync: false

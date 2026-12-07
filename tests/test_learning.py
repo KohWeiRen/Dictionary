@@ -1,4 +1,4 @@
-"""Offline regression coverage for the Pi/Telegram/AI integration."""
+"""Offline regression coverage for the Telegram/AI Spanish tutor."""
 import datetime
 import json
 import os
@@ -8,38 +8,70 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 TEST_ENV = {
-    "GEMINI_MODEL": "gemini-3.8-flash", "GEMINI_FALLBACK_MODELS": "none",
+    "AI_PROVIDER": "opencode", "OPENCODE_API_KEY": "test-secret-api-key",
+    "AI_API_KEY": "", "OPENAI_API_KEY": "", "AI_MODEL": "deepseek-v4.1-flash",
+    "AI_FALLBACK_MODELS": "none", "AI_BASE_URL": "",
+    "GEMINI_MODEL": "gemini-3.8-flash", "GEMINI_FALLBACK_MODELS": "none", "GEMINI_API_KEY": "",
     "DATABASE_URL": "", "RENDER": "", "REQUIRE_DATABASE": "false", "GITHUB_ACTIONS": "",
     "TELEGRAM_API_KEY": "123:test-token", "BOT_OWNER_ID": "123",
     "MERRIAM_WEBSTER_DICT_API": "test", "MERRIAM_WEBSTER_SPANISH_DICT_API": "test",
-    "WEBHOOK_SECRET": "test-secret", "GEMINI_API_KEY": "test-secret-api-key",
-    "AI_DAILY_LIMIT": "20", "SPANISH_LEVEL": "A1", "LEARNING_START_DATE": "2026-10-07",
+    "WEBHOOK_SECRET": "test-secret", "AI_DAILY_LIMIT": "20",
+    "SPANISH_LEVEL": "A1", "LEARNING_START_DATE": "2026-10-07",
 }
 with patch.dict(os.environ, TEST_ENV):
     import app
     import run_bot
     import get_random_word_daily as daily
-    from Custom_modules import dictionary_api_v2 as dictionary, spanish_audio, telegram_bot
-    from Custom_modules import gemini_client as gemini, learning_store as store, spanish_lessons as lessons, bot_commands as commands
+    from Custom_modules import ai_client as ai, dictionary_api_v2 as dictionary
+    from Custom_modules import drills, learning_store as store, spanish_audio
+    from Custom_modules import spanish_lessons as lessons, bot_commands as commands
+    from Custom_modules.conjugator import check_answer, conjugate
+    from Custom_modules.curriculum import unit_by_key
     from Custom_modules.english_vocabulary import WORDS
 
 TODAY = datetime.date(2026, 10, 7)
 LESSON_DATA = {
     "title": "At a cafe", "level": "A1",
-    "vocabulary": [{"spanish": "un cafe", "english": "a coffee"}, {"spanish": "por favor", "english": "please"}],
-    "grammar": "Use quiero plus a noun for a simple order.",
-    "dialogue": [{"spanish": "Quiero un cafe, por favor.", "english": "I'd like a coffee, please."}, {"spanish": "Claro.", "english": "Of course."}],
-    "mistake": "Say quiero, not quero.", "exercise": "Ask for a coffee.",
-    "answer": "Quiero un cafe, por favor.", "speaking": "Repeat, then change your order.",
+    "mission": "Order a drink and say what you are going to do next.",
+    "vocabulary": [
+        {"spanish": "un cafe", "english": "a coffee", "form": "noun", "use": "Use un for a masculine singular noun."},
+        {"spanish": "por favor", "english": "please", "form": "phrase", "use": "Add it to any request."},
+        {"spanish": "pedir", "english": "to order", "form": "infinitive", "use": "Use after quiero, voy a or puedo."},
+    ],
+    "examples": [
+        {"spanish": "Voy a pedir un cafe.", "english": "I am going to order a coffee.", "frame": "ir + a + infinitive"},
+        {"spanish": "Quiero pedir un cafe.", "english": "I want to order a coffee.", "frame": "querer + infinitive"},
+        {"spanish": "Pido un cafe.", "english": "I order a coffee.", "frame": "present main verb"},
+    ],
+    "dialogue": [
+        {"spanish": "Que vas a pedir?", "english": "What are you going to order?", "tense": "future"},
+        {"spanish": "Voy a pedir un cafe.", "english": "I am going to order a coffee.", "tense": "future"},
+        {"spanish": "Ayer pedi te.", "english": "Yesterday I ordered tea.", "tense": "past (preterite)"},
+    ],
+    "mistake": "Do not say voy a pido; say voy a pedir.",
+    "exercise": "Translate: I am going to order a coffee.",
+    "answer": "Voy a pedir un cafe.",
+    "speaking": "Say what you are going to order today.",
+    "win": "You can now order a drink and make a plan.",
+    "unit_key": "future", "focus_verb": "jugar",
 }
+GENERATED_DATA = {key: value for key, value in LESSON_DATA.items() if key not in ("unit_key", "focus_verb")}
 REPLY_DATA = {
-    "reply_es": "Claro.", "translation_en": "Of course.", "correction_es": "Quiero un cafe.",
-    "explanation_en": "Use quiero, not quero.", "follow_up_es": "Quieres agua?", "follow_up_en": "Do you want water?",
+    "reply_es": "Claro.", "translation_en": "Of course.",
+    "correction_es": "Quiero un cafe.",
+    "explanation_en": "Use quiero, not quero.",
+    "form_note": "querer + infinitive",
+    "tense_tip": "Ayer quise un cafe. - Yesterday I wanted a coffee.",
+    "follow_up_es": "Quieres agua?", "follow_up_en": "Do you want water?",
 }
 
 
 def lesson():
     return lessons.SpanishLesson.model_validate(LESSON_DATA)
+
+
+def generated():
+    return lessons.GeneratedLesson.model_validate(GENERATED_DATA)
 
 
 def entry(word, lang, audio=None):
@@ -48,10 +80,19 @@ def entry(word, lang, audio=None):
             "fl": "noun", "shortdef": ["a teaching example"]}
 
 
-def response(payload, status=200, state="completed"):
+def response(payload, status=200, finish="stop"):
     import httpx
-    body = {"status": state, "steps": [{"type": "model_output", "content": [{"type": "text", "text": json.dumps(payload)}]}]}
-    return httpx.Response(status, json=body, request=httpx.Request("POST", gemini.ENDPOINT))
+    if status >= 400:
+        body = {"error": {"type": "test_error", "message": "test failure"}}
+    else:
+        body = {"choices": [{"message": {"content": json.dumps(payload)}, "finish_reason": finish}]}
+    return httpx.Response(status, json=body, request=httpx.Request("POST", ai.OPENCODE_ENDPOINT))
+
+
+def raw_response(content, status=200):
+    import httpx
+    body = {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+    return httpx.Response(status, json=body, request=httpx.Request("POST", ai.OPENCODE_ENDPOINT))
 
 
 class IsolatedStore:
@@ -125,68 +166,129 @@ class AIIntegrationTests(IsolatedStore, unittest.TestCase):
         client.__enter__.return_value.post.return_value = result
         return client
 
-    def test_verified_rest_format_and_header_key(self):
-        client = self.mock_client(response(LESSON_DATA))
-        with patch.object(gemini.httpx, "Client", return_value=client):
-            result = gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
+    def test_openai_compatible_request_format_and_headers(self):
+        client = self.mock_client(response(GENERATED_DATA))
+        with patch.object(ai.httpx, "Client", return_value=client):
+            result = ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
         self.assertEqual(result.title, "At a cafe")
         call = client.__enter__.return_value.post.call_args
-        self.assertEqual(call.args[0], gemini.ENDPOINT)
+        self.assertEqual(call.args[0], ai.OPENCODE_ENDPOINT)
         self.assertNotIn("test-secret-api-key", call.args[0])
-        self.assertEqual(call.kwargs["headers"]["x-goog-api-key"], "test-secret-api-key")
-        self.assertFalse(call.kwargs["json"]["store"])
-        self.assertEqual(call.kwargs["json"]["response_format"]["mime_type"], "application/json")
+        self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer test-secret-api-key")
+        self.assertIn("x-opencode-session", call.kwargs["headers"])
+        self.assertEqual(call.kwargs["json"]["model"], "deepseek-v4.1-flash")
+        self.assertEqual(call.kwargs["json"]["response_format"]["type"], "json_schema")
+        self.assertTrue(call.kwargs["json"]["response_format"]["json_schema"]["strict"])
+
+    def test_json_schema_rejection_falls_back_to_json_object(self):
+        client = MagicMock()
+        post = client.__enter__.return_value.post
+        post.side_effect = [response({}, status=400), response(GENERATED_DATA)]
+        with patch.object(ai.httpx, "Client", return_value=client):
+            self.assertEqual(ai.generate_json("tutor", "lesson", lessons.GeneratedLesson).title, "At a cafe")
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[1].kwargs["json"]["response_format"]["type"], "json_object")
+        self.assertIn("schema", post.call_args_list[1].kwargs["json"]["messages"][1]["content"])
+
+    def test_validation_repair_returns_valid_lesson(self):
+        client = MagicMock()
+        post = client.__enter__.return_value.post
+        post.side_effect = [response({"title": "missing fields"}), response(GENERATED_DATA)]
+        with patch.object(ai.httpx, "Client", return_value=client):
+            self.assertEqual(ai.generate_json("tutor", "lesson", lessons.GeneratedLesson).title, "At a cafe")
+        self.assertEqual(post.call_count, 2)
+        self.assertIn("failed validation", post.call_args_list[1].kwargs["json"]["messages"][1]["content"])
+
+    def test_validation_failure_after_repair_is_safe(self):
+        client = MagicMock()
+        post = client.__enter__.return_value.post
+        post.side_effect = [response({"title": "missing fields"}), response({"title": "still missing"})]
+        with patch.object(ai.httpx, "Client", return_value=client), self.assertLogs(ai.logger, level="ERROR"):
+            with self.assertRaises(ai.AIUnavailable) as error:
+                ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
+        self.assertIn("invalid", str(error.exception).lower())
+        self.assertNotIn("missing fields", str(error.exception))
 
     def test_quota_error_is_safe_and_not_retried(self):
         client = self.mock_client(response({}, status=429))
-        with patch.object(gemini.httpx, "Client", return_value=client), self.assertRaises(gemini.AIUnavailable) as error:
-            gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
+        with patch.object(ai.httpx, "Client", return_value=client), self.assertRaises(ai.AIUnavailable) as error:
+            ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
         self.assertIn("quota", str(error.exception))
         client.__enter__.return_value.post.assert_called_once()
         self.assertNotIn("test-secret-api-key", str(error.exception))
 
     def test_missing_key_does_not_call_api_or_consume_budget(self):
-        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), patch.object(gemini.httpx, "Client") as client, patch.object(store, "reserve_request") as reserve:
-            with self.assertRaises(gemini.AIUnavailable):
-                gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
+        with patch.dict(os.environ, {"OPENCODE_API_KEY": "", "AI_API_KEY": "", "AI_PROVIDER": "opencode"}), \
+                patch.object(ai.httpx, "Client") as client, patch.object(store, "reserve_request") as reserve:
+            with self.assertRaises(ai.AIUnavailable):
+                ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
         client.assert_not_called()
         reserve.assert_not_called()
 
-    def test_invalid_and_incomplete_ai_output_rejected(self):
-        for result in (response({"title": "missing fields"}), response(LESSON_DATA, state="incomplete")):
-            with patch.object(gemini.httpx, "Client", return_value=self.mock_client(result)), self.assertRaises(gemini.AIUnavailable):
-                gemini.generate_json("tutor", "lesson", lessons.SpanishLesson)
+    def test_incomplete_and_empty_output_are_rejected(self):
+        import httpx
+        malformed = httpx.Response(200, content=b"not-json",
+                                   request=httpx.Request("POST", ai.OPENCODE_ENDPOINT))
+        for result in (response(GENERATED_DATA, finish="length"), raw_response(""), malformed):
+            client = self.mock_client(result)
+            with patch.object(ai.httpx, "Client", return_value=client), self.assertRaises(ai.AIUnavailable):
+                ai.generate_json("tutor", "lesson", lessons.GeneratedLesson)
+            client.__enter__.return_value.post.assert_called_once()
+
+    def test_fallback_model_after_service_error(self):
+        client = MagicMock()
+        post = client.__enter__.return_value.post
+        post.side_effect = [response({}, status=503), response(GENERATED_DATA)]
+        with patch.dict(os.environ, {"AI_MODEL": "primary", "AI_FALLBACK_MODELS": "backup"}), \
+                patch.object(ai.httpx, "Client", return_value=client):
+            with self.assertLogs(ai.logger, level="WARNING"):
+                self.assertEqual(ai.generate_json("tutor", "lesson", lessons.GeneratedLesson).title, "At a cafe")
+        self.assertEqual([call.kwargs["json"]["model"] for call in post.call_args_list], ["primary", "backup"])
+
+    def test_gemini_backend_still_supports_voice(self):
+        import httpx
+        body = {"status": "completed", "steps": [{"type": "model_output", "content": [
+            {"type": "text", "text": json.dumps(REPLY_DATA)}]}]}
+        result = httpx.Response(200, json=body, request=httpx.Request("POST", ai.GEMINI_ENDPOINT))
+        client = self.mock_client(result)
+        with patch.dict(os.environ, {"AI_PROVIDER": "gemini", "GEMINI_API_KEY": "test-gemini-key"}), \
+                patch.object(ai.httpx, "Client", return_value=client):
+            reply = ai.generate_json("tutor", "voice", lessons.TutorReply, audio=(b"ogg", "audio/ogg"), provider="gemini")
+        self.assertEqual(reply.reply_es, "Claro.")
+        self.assertEqual(client.__enter__.return_value.post.call_args.kwargs["headers"]["x-goog-api-key"], "test-gemini-key")
 
     def test_once_daily_cache_survives_new_connection(self):
-        with patch.object(lessons, "generate_json", return_value=lesson()) as generate:
+        with patch.object(lessons, "generate_json", return_value=generated()) as generate:
             first = lessons.lesson_for_date(123)
             second = lessons.lesson_for_date(123)
         self.assertEqual(first, second)
         generate.assert_called_once()
-        self.assertEqual(lessons.SpanishLesson.model_validate_json(store.cached_lesson(123, TODAY)), first)
+        self.assertEqual(lessons.load_lesson(store.cached_lesson(123, TODAY)), first)
 
     def test_new_lesson_uses_previous_vocabulary_and_practice(self):
         store.save_lesson(123, TODAY - datetime.timedelta(days=1), lesson().model_dump_json())
         store.add_exchange(123, "Quero cafe", "Use quiero")
-        with patch.object(lessons, "generate_json", return_value=lesson()) as generate:
+        with patch.object(lessons, "generate_json", return_value=generated()) as generate:
             lessons.lesson_for_date(123)
         prompt = generate.call_args.args[1]
         self.assertIn("un cafe", prompt)
         self.assertIn("Quero cafe", prompt)
-        self.assertIn("ser for origin", prompt)
+        self.assertIn('"key": "present"', prompt)
+        self.assertIn("comer", prompt)
+        self.assertIn("form_lab", prompt)
 
     def test_past_replay_does_not_generate_and_missing_date_is_clear(self):
         past = TODAY - datetime.timedelta(days=1)
         with patch.object(lessons, "generate_json") as generate:
-            with self.assertRaises(gemini.AIUnavailable):
+            with self.assertRaises(ai.AIUnavailable):
                 lessons.lesson_for_date(123, past)
             store.save_lesson(123, past, lesson().model_dump_json())
             self.assertEqual(lessons.lesson_for_date(123, past), lesson())
         generate.assert_not_called()
 
     def test_generation_failure_releases_lock_and_does_not_cache(self):
-        with patch.object(lessons, "generate_json", side_effect=gemini.AIUnavailable("offline")):
-            with self.assertRaises(gemini.AIUnavailable):
+        with patch.object(lessons, "generate_json", side_effect=ai.AIUnavailable("offline")):
+            with self.assertRaises(ai.AIUnavailable):
                 lessons.lesson_for_date(123)
         self.assertIsNone(store.cached_lesson(123, TODAY))
         self.assertTrue(store.claim_lesson(123, TODAY))
@@ -194,7 +296,7 @@ class AIIntegrationTests(IsolatedStore, unittest.TestCase):
     def test_simultaneous_generation_claim_does_not_duplicate_api_call(self):
         store.claim_lesson(123, TODAY)
         with patch.object(lessons, "generate_json") as generate:
-            with self.assertRaises(gemini.AIUnavailable):
+            with self.assertRaises(ai.AIUnavailable):
                 lessons.lesson_for_date(123)
         generate.assert_not_called()
 
@@ -202,7 +304,7 @@ class AIIntegrationTests(IsolatedStore, unittest.TestCase):
         with patch.dict(os.environ, {"AI_DAILY_LIMIT": "2"}):
             store.reserve_request(TODAY)
             store.reserve_request(TODAY)
-            with self.assertRaises(gemini.AIUnavailable):
+            with self.assertRaises(ai.AIUnavailable):
                 store.reserve_request(TODAY)
             store.reserve_request(TODAY + datetime.timedelta(days=1))
 
@@ -212,7 +314,7 @@ class AIIntegrationTests(IsolatedStore, unittest.TestCase):
             try:
                 store.reserve_request(TODAY)
                 return True
-            except gemini.AIUnavailable:
+            except ai.AIUnavailable:
                 return False
         with patch.dict(os.environ, {"AI_DAILY_LIMIT": "2"}), ThreadPoolExecutor(max_workers=4) as pool:
             accepted = list(pool.map(reserve, range(8)))
@@ -220,44 +322,70 @@ class AIIntegrationTests(IsolatedStore, unittest.TestCase):
 
     def test_saved_lesson_available_without_key(self):
         store.save_lesson(123, TODAY, lesson().model_dump_json())
-        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), patch.object(lessons, "generate_json") as generate:
+        with patch.dict(os.environ, {"OPENCODE_API_KEY": "", "AI_API_KEY": "", "GEMINI_API_KEY": ""}), \
+                patch.object(lessons, "generate_json") as generate:
             self.assertEqual(lessons.lesson_for_date(123), lesson())
         generate.assert_not_called()
 
     def test_level_persists_and_changes_tutor_context(self):
         store.set_level(123, "A2")
         data = {**LESSON_DATA, "level": "A2"}
-        with patch.object(lessons, "generate_json", return_value=lessons.SpanishLesson.model_validate(data)) as generate:
+        with patch.object(lessons, "generate_json", return_value=lessons.GeneratedLesson.model_validate(
+                {k: v for k, v in data.items() if k not in ("unit_key", "focus_verb")})) as generate:
             lessons.lesson_for_date(123)
         self.assertIn('"level": "A2"', generate.call_args.args[1])
         self.assertEqual(store.get_level(123), "A2")
 
     def test_practice_correction_persists_bounded_context(self):
         reply = lessons.TutorReply.model_validate(REPLY_DATA)
-        with patch.object(lessons, "generate_json", return_value=reply):
+        with patch.object(lessons, "generate_json", return_value=reply) as generate:
             for i in range(8):
                 lessons.practice_reply(123, f"Quero cafe {i}")
         history = store.conversation(123)
         self.assertEqual(len(history), 12)
         self.assertEqual(history[-2]["text"], "Quero cafe 7")
         self.assertIn("Quiero", history[-1]["text"])
+        prompt = generate.call_args.args[1]
+        self.assertIn("form_note", prompt)
+        self.assertIn("smallest real error", prompt)
         store.reset_conversation(123)
         self.assertEqual(store.conversation(123), [])
 
     def test_model_answer_separate_from_initial_lesson(self):
-        output = lessons.format_lesson(lesson(), TODAY)
+        store.save_lesson(123, TODAY, lesson().model_dump_json())
+        output = lessons.format_lesson(lesson(), TODAY, 123)
         self.assertNotIn("Model answer", output)
         self.assertIn("/answer 2026-10-07", output)
         self.assertIn(lesson().answer, lessons.format_answer(lesson()))
+
+    def test_rich_lesson_shows_form_lab_tense_table_and_bridges(self):
+        store.save_lesson(123, TODAY, lesson().model_dump_json())
+        output = lessons.format_lesson(lesson(), TODAY, 123)
+        for expected in ("WHY IT WORKS", "English:", "Mandarin:", "FORM LAB — jugar",
+                         "TENSE TABLE — jugar", "juego", "jugué", "voy a jugar",
+                         "WATCH OUT", "YOUR TURN", "/drill", "/grammar"):
+            self.assertIn(expected, output)
+
+    def test_legacy_saved_lesson_still_replays(self):
+        legacy = {"title": "At a cafe", "level": "A1",
+                  "vocabulary": [{"spanish": "un cafe", "english": "a coffee"},
+                                 {"spanish": "por favor", "english": "please"}],
+                  "grammar": "Use quiero plus a noun.",
+                  "dialogue": [{"spanish": "Quiero un cafe.", "english": "I want a coffee."},
+                               {"spanish": "Claro.", "english": "Of course."}],
+                  "mistake": "Say quiero, not quero.", "exercise": "Ask for a coffee.",
+                  "answer": "Quiero un cafe, por favor.", "speaking": "Repeat."}
+        store.save_lesson(123, TODAY, json.dumps(legacy))
+        loaded = lessons.lesson_for_date(123)
+        output = lessons.format_lesson(loaded, TODAY, 123)
+        self.assertIn("Use quiero plus a noun.", output)
+        self.assertIn("Short conversation", output)
 
     def test_voice_uses_inline_ogg_and_saves_transcript_only(self):
         voice_reply = lessons.VoiceTutorReply.model_validate({**REPLY_DATA, "transcript_es": "Quero cafe"})
         with patch.object(lessons, "generate_json", return_value=voice_reply) as generate:
             result = lessons.practice_voice(123, b"fake-ogg-audio")
-        content = generate.call_args.args[1]
-        self.assertEqual(content[1]["mime_type"], "audio/ogg")
-        import base64
-        self.assertEqual(base64.b64decode(content[1]["data"]), b"fake-ogg-audio")
+        self.assertEqual(generate.call_args.kwargs["audio"], (b"fake-ogg-audio", "audio/ogg"))
         self.assertEqual(store.conversation(123)[0]["text"], "Quero cafe")
         self.assertIn("I heard: Quero cafe", lessons.format_reply(result))
         self.assertFalse(list(store.data_directory().glob("*.ogg")))
@@ -265,14 +393,15 @@ class AIIntegrationTests(IsolatedStore, unittest.TestCase):
     def test_voice_size_checked_before_ai(self):
         with patch.object(lessons, "generate_json") as generate:
             for content in (b"", b"x" * 2_000_001):
-                with self.assertRaises(gemini.AIUnavailable):
+                with self.assertRaises(ai.AIUnavailable):
                     lessons.practice_voice(123, content)
         generate.assert_not_called()
 
     def test_daily_outage_still_has_english_and_honest_cached_review(self):
         past = TODAY - datetime.timedelta(days=1)
         store.save_lesson(123, past, lesson().model_dump_json())
-        with patch.object(daily, "fetch_mw_english_json", return_value=[]), patch.object(daily, "lesson_for_date", side_effect=gemini.AIUnavailable("quota exhausted")):
+        with patch.object(daily, "fetch_mw_english_json", return_value=[]), \
+                patch.object(daily, "lesson_for_date", side_effect=ai.AIUnavailable("quota exhausted")):
             bundle = daily.build_daily_bundle(TODAY, 123)
         self.assertIn("reticent", bundle.text)
         self.assertIn("quota exhausted", bundle.text)
@@ -280,8 +409,78 @@ class AIIntegrationTests(IsolatedStore, unittest.TestCase):
         self.assertEqual(bundle.speech, lesson().audio_text)
 
 
+class LocalReferenceAndDrillTests(IsolatedStore, unittest.TestCase):
+    def test_conjugation_engine_core_forms(self):
+        self.assertEqual(conjugate("jugar", "present")[0], "juego")
+        self.assertEqual(conjugate("jugar", "preterite")[0], "jugué")
+        self.assertEqual(conjugate("tener", "preterite")[0], "tuve")
+        self.assertEqual(conjugate("ir", "imperfect")[0], "iba")
+        self.assertEqual(conjugate("hablar", "future")[1], "vas a hablar")
+        self.assertEqual(conjugate("hacer", "perfect")[2], "ha hecho")
+        self.assertEqual(conjugate("comer", "preterite")[0], "comí")
+        self.assertEqual(conjugate("vivir", "imperfect")[3], "vivíamos")
+
+    def test_drill_answers_are_checked_locally_with_accent_warning(self):
+        self.assertEqual(check_answer("jugué", "jugué"), (True, "✅ Correct."))
+        correct, message = check_answer("jugué", "jugue")
+        self.assertTrue(correct)
+        self.assertIn("accent", message)
+        self.assertFalse(check_answer("jugué", "jugaba")[0])
+
+    def test_drill_progress_and_stats(self):
+        text = drills.start_drill(123, "A1", "present")
+        self.assertIn("Drill 1/5", text)
+        for _ in range(drills.QUESTIONS_PER_DRILL):
+            state = json.loads(store.pending_drill(123))
+            answer = state["drill"]["answer"]
+            feedback = drills.answer_drill(123, "A1", answer)
+            self.assertIn("✅", feedback)
+        self.assertIn("Drill complete", feedback)
+        self.assertIsNone(store.pending_drill(123))
+        stats = store.progress_summary(123)
+        self.assertEqual(stats["drill_asked"], 5)
+        self.assertEqual(stats["drill_correct"], 5)
+
+    def test_drill_can_be_started_and_answered_through_dispatch(self):
+        import asyncio
+        with patch.object(commands, "practice_reply") as ai_reply, \
+                patch.object(commands, "_send_async", new_callable=AsyncMock) as send:
+            asyncio.run(commands.dispatch_text(123, "/drill choose"))
+            state = json.loads(store.pending_drill(123))
+            asyncio.run(commands.dispatch_text(123, state["drill"]["answer"]))
+        ai_reply.assert_not_called()
+        self.assertIn("Drill", send.call_args_list[0].args[0])
+        self.assertIn("✅", send.call_args_list[1].args[0])
+        self.assertIsNotNone(store.pending_drill(123))
+
+    def test_stop_clears_drill(self):
+        drills.start_drill(123, "A1", "present")
+        self.assertIsNotNone(store.pending_drill(123))
+        store.clear_drill(123)
+        self.assertIsNone(store.pending_drill(123))
+
+    def test_grammar_and_conjugation_cards_do_not_call_ai(self):
+        with patch.object(lessons, "generate_json") as generate:
+            grammar = commands.grammar_card(123, "future")
+            conjugation = commands.conjugation_card("jugar past")
+        generate.assert_not_called()
+        self.assertIn("WHY IT WORKS", grammar)
+        self.assertIn("voy a jugar", grammar)
+        self.assertIn("jugué", conjugation)
+        self.assertIn("PAST (PRETÉRITO)", conjugation)
+
+    def test_progress_reports_streak_and_wins(self):
+        store.save_lesson(123, TODAY - datetime.timedelta(days=1), lesson().model_dump_json())
+        store.save_lesson(123, TODAY, lesson().model_dump_json())
+        output = lessons.format_progress(123)
+        self.assertIn("2-day streak", output)
+        self.assertIn("You can now order a drink", output)
+        self.assertIn("Unit", output)
+
+
 class DeliveryTests(IsolatedStore, unittest.IsolatedAsyncioTestCase):
     async def test_send_chunks_under_telegram_limit(self):
+        from Custom_modules import telegram_bot
         bot = AsyncMock()
         bot.__aenter__.return_value = bot
         with patch.object(telegram_bot, "Bot", return_value=bot):
@@ -289,6 +488,7 @@ class DeliveryTests(IsolatedStore, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(call.kwargs["text"]) for call in bot.send_message.call_args_list], [4096, 904])
 
     async def test_normal_and_slow_audio_uploads(self):
+        from Custom_modules import telegram_bot
         bot = AsyncMock()
         bot.__aenter__.return_value = bot
         with patch.object(telegram_bot, "Bot", return_value=bot), patch.object(spanish_audio, "synthesize_spanish", return_value=b"mp3") as synth:
@@ -297,6 +497,7 @@ class DeliveryTests(IsolatedStore, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.send_audio.await_count, 2)
 
     async def test_audio_failure_gives_retry(self):
+        from Custom_modules import telegram_bot
         bot = AsyncMock()
         bot.__aenter__.return_value = bot
         with patch.object(telegram_bot, "Bot", return_value=bot), patch.object(spanish_audio, "synthesize_spanish", side_effect=OSError("offline")):
@@ -331,6 +532,7 @@ class DeliveryTests(IsolatedStore, unittest.IsolatedAsyncioTestCase):
             await commands.dispatch_text(123, "Quero cafe")
         reply.assert_called_once_with(123, "Quero cafe", False)
         self.assertIn("Try: Quiero", send.call_args.args[0])
+        self.assertIn("Tense shift", send.call_args.args[0])
 
     async def test_other_chat_cannot_consume_ai_quota(self):
         with patch.object(commands, "_send_async", new_callable=AsyncMock), patch.object(commands, "practice_reply") as reply, patch.object(commands, "lesson_for_date") as generate:
@@ -390,6 +592,7 @@ class DeliveryTests(IsolatedStore, unittest.IsolatedAsyncioTestCase):
 
 class SpeechAndWebhookTests(IsolatedStore, unittest.TestCase):
     def test_tts_disk_cache_survives_memory_cache_reset(self):
+        from Custom_modules import telegram_bot
         with patch("gtts.gTTS") as tts:
             tts.return_value.write_to_fp.side_effect = lambda stream: stream.write(b"test-mp3")
             self.assertEqual(spanish_audio.synthesize_spanish("Hola."), b"test-mp3")

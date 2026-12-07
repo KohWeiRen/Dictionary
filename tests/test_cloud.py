@@ -101,7 +101,7 @@ class PostgresIntegrationTests(_learning.AIIntegrationTests):
         self.addCleanup(settings.stop)
         store.initialize()
         with store.database() as db:
-            for table in ("lessons", "profiles", "history", "requests", "generation_locks", "deliveries", "telegram_updates"):
+            for table in ("lessons", "profiles", "history", "requests", "generation_locks", "deliveries", "telegram_updates", "drill_state", "drill_stats"):
                 db.execute(f"DELETE FROM {table}")
 
     def test_postgres_delivery_and_update_records(self):
@@ -118,7 +118,7 @@ class PostgresIntegrationTests(_learning.AIIntegrationTests):
             result = subprocess.run([sys.executable, "-c",
                 "import datetime; from Custom_modules.spanish_lessons import lesson_for_date; "
                 "print(lesson_for_date(123, datetime.date(2026, 10, 7)).title)"],
-                env={**os.environ, "BOT_DATA_DIR": empty_directory, "GEMINI_API_KEY": ""},
+                env={**os.environ, "BOT_DATA_DIR": empty_directory, "OPENCODE_API_KEY": "", "AI_API_KEY": "", "GEMINI_API_KEY": ""},
                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, "Fresh-process PostgreSQL replay failed")
         self.assertEqual(result.stdout.strip(), "At a cafe")

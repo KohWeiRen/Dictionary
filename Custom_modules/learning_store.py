@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 from zoneinfo import ZoneInfo
-from Custom_modules.gemini_client import AIUnavailable
+from Custom_modules.errors import AIUnavailable
 
 TIMEZONE = ZoneInfo("Asia/Singapore")
 _initialized = set()
@@ -62,6 +62,8 @@ def _schema(db, postgres=False):
         "CREATE TABLE IF NOT EXISTS generation_locks (chat TEXT NOT NULL, day TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL, PRIMARY KEY (chat, day))",
         "CREATE TABLE IF NOT EXISTS deliveries (chat TEXT NOT NULL, day TEXT NOT NULL, status TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL, PRIMARY KEY (chat, day))",
         "CREATE TABLE IF NOT EXISTS telegram_updates (id BIGINT PRIMARY KEY, status TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS drill_state (chat TEXT PRIMARY KEY, payload TEXT NOT NULL, updated DOUBLE PRECISION NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS drill_stats (chat TEXT PRIMARY KEY, asked INTEGER NOT NULL, correct INTEGER NOT NULL)",
     ]
     for statement in statements:
         db.execute(statement)
@@ -132,6 +134,57 @@ def recent_lessons(chat: int | str, before: datetime.date, limit: int = 7) -> li
 def lesson_count(chat: int | str, before: datetime.date) -> int:
     with database() as db:
         return db.execute("SELECT COUNT(*) AS total FROM lessons WHERE chat=? AND day<?", (str(chat), before.isoformat())).fetchone()["total"]
+
+
+def latest_lesson(chat: int | str) -> dict | None:
+    with database() as db:
+        row = db.execute("SELECT day, payload FROM lessons WHERE chat=? ORDER BY day DESC LIMIT 1", (str(chat),)).fetchone()
+        return dict(row) if row else None
+
+
+def progress_summary(chat: int | str) -> dict:
+    with database() as db:
+        lesson_rows = db.execute("SELECT day FROM lessons WHERE chat=? ORDER BY day DESC", (str(chat),)).fetchall()
+        drill = db.execute("SELECT asked, correct FROM drill_stats WHERE chat=?", (str(chat),)).fetchone()
+    days = {datetime.date.fromisoformat(row["day"]) for row in lesson_rows}
+    today = local_today()
+    cursor = today if today in days else today - datetime.timedelta(days=1)
+    streak = 0
+    while cursor in days:
+        streak += 1
+        cursor -= datetime.timedelta(days=1)
+    return {
+        "total": len(days),
+        "streak": streak,
+        "last_day": max(days).isoformat() if days else "",
+        "drill_asked": drill["asked"] if drill else 0,
+        "drill_correct": drill["correct"] if drill else 0,
+    }
+
+
+def save_drill(chat: int | str, payload: str) -> None:
+    with database() as db:
+        db.execute("""INSERT INTO drill_state VALUES (?, ?, ?)
+            ON CONFLICT (chat) DO UPDATE SET payload=excluded.payload, updated=excluded.updated""",
+                   (str(chat), payload, time.time()))
+
+
+def pending_drill(chat: int | str) -> str | None:
+    with database() as db:
+        row = db.execute("SELECT payload FROM drill_state WHERE chat=?", (str(chat),)).fetchone()
+        return row["payload"] if row else None
+
+
+def clear_drill(chat: int | str) -> None:
+    with database() as db:
+        db.execute("DELETE FROM drill_state WHERE chat=?", (str(chat),))
+
+
+def record_drill(chat: int | str, correct: bool) -> None:
+    with database() as db:
+        db.execute("""INSERT INTO drill_stats VALUES (?, 1, ?)
+            ON CONFLICT (chat) DO UPDATE SET asked=drill_stats.asked+1, correct=drill_stats.correct+?""",
+                   (str(chat), int(correct), int(correct)))
 
 
 def get_level(chat: int | str) -> str:
