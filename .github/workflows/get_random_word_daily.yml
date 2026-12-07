@@ -31,10 +31,10 @@ jobs:
           BOT_OWNER_ID: ${{ secrets.BOT_OWNER_ID }}
           MERRIAM_WEBSTER_DICT_API: ${{ secrets.MERRIAM_WEBSTER_DICT_API}}
           MERRIAM_WEBSTER_SPANISH_DICT_API: ${{ secrets.MERRIAM_WEBSTER_SPANISH_DICT_API}}
-          AI_PROVIDER: ${{ vars.AI_PROVIDER }}
+          AI_PROVIDER: ${{ vars.AI_PROVIDER || secrets.AI_PROVIDER }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          AI_MODEL: ${{ vars.AI_MODEL }}
-          AI_FALLBACK_MODELS: ${{ vars.AI_FALLBACK_MODELS }}
+          AI_MODEL: ${{ vars.AI_MODEL || secrets.AI_MODEL }}
+          AI_FALLBACK_MODELS: ${{ vars.AI_FALLBACK_MODELS || secrets.AI_FALLBACK_MODELS }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           REQUIRE_DATABASE: "true"

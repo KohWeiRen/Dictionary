@@ -13,10 +13,10 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Check shared database and AI provider
         env:
-          AI_PROVIDER: ${{ vars.AI_PROVIDER }}
+          AI_PROVIDER: ${{ vars.AI_PROVIDER || secrets.AI_PROVIDER }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          AI_MODEL: ${{ vars.AI_MODEL }}
-          AI_FALLBACK_MODELS: ${{ vars.AI_FALLBACK_MODELS }}
+          AI_MODEL: ${{ vars.AI_MODEL || secrets.AI_MODEL }}
+          AI_FALLBACK_MODELS: ${{ vars.AI_FALLBACK_MODELS || secrets.AI_FALLBACK_MODELS }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           BOT_OWNER_ID: ${{ secrets.BOT_OWNER_ID }}
